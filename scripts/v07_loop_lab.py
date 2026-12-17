@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "vendor/progen/progen2"))
 
 from models.progen.modeling_progen import ProGenForCausalLM
 from progen_loop.loop_v2 import patch_fast_sdpa
+from progen_loop.v07_fusion import configure, check_and_configure_teacher
 from progen_loop.loop_v3 import (
     ProGenLoopV3,
     build_width_expanded_small_loop,
@@ -156,6 +157,8 @@ def build_student_v3(args) -> ProGenLoopV3:
         bridge_shared=not args.bridge_per_step,
         use_hyper_conn=args.use_hyper_conn,
         grad_checkpoint=args.grad_checkpoint,
+        checkpoint_keep_last=getattr(args, "checkpoint_keep_last", 0),
+        train_fused_gelu=getattr(args, "train_fused_gelu", False),
     )
     if args.init_mode == "width_expand_small":
         return build_width_expanded_small_loop(
@@ -169,20 +172,34 @@ def build_student_v3(args) -> ProGenLoopV3:
     return ProGenLoopV3(base, **loop_kw)
 
 
+def split_batch(indices, parts):
+    """Preserve the sampler order and never emit an empty slice."""
+    n = len(indices)
+    parts = min(n, parts)
+    for j in range(parts):
+        yield indices[j * n // parts:(j + 1) * n // parts]
+
+
 def run_train(args):
+    if args.ascend:
+        from progen_loop.ascend import SafeNPUGradScaler, enable_ascend
+
+        enable_ascend()
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    device_type = "npu" if args.ascend else "cuda"
     if world_size > 1:
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="hccl" if args.ascend else "nccl")
         torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
+        device = torch.device(device_type, local_rank)
     else:
-        device = torch.device("cuda")
+        device = torch.device(device_type)
     is_main = rank == 0
 
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    if not args.ascend:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     random.seed(args.seed + rank)
     np.random.seed(args.seed + rank)
     torch.manual_seed(args.seed + rank)
@@ -216,6 +233,13 @@ def run_train(args):
         )
 
     student_raw = build_student_v3(args).to(device=device, dtype=torch.float32)
+    if args.ascend or args.fold_lora:
+        configure(
+            student_raw, rope=args.train_npu_rope, fold=args.fold_lora,
+            swiglu=args.train_npu_swiglu, share_ln_cast=args.share_ln_cast,
+            packed_rotary=args.packed_rotary, attention_plan=args.attention_plan,
+            remat_gelu=args.remat_gelu, gemm_plan=args.gemm_plan,
+        )
     pcounts = student_raw.parameter_counts()
     if args.max_params > 0 and pcounts["total_params"] > args.max_params:
         raise ValueError(
@@ -253,10 +277,14 @@ def run_train(args):
     amp_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
     amp_dtype = amp_map[args.amp_dtype]
     use_autocast = amp_dtype != torch.float32
-    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+    if args.ascend:
+        scaler = SafeNPUGradScaler(enabled=(amp_dtype == torch.float16))
+    else:
+        scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
     # Load frozen online ProGen2-medium teacher
     teacher = None
+    check_teacher = args.teacher_table
     projectors = None
     teacher_layers: list[int] = []
     include_final_hid = False
@@ -289,7 +317,12 @@ def run_train(args):
                 "group_name": "hidden_proj",
             })
 
-    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
+    optimizer = torch.optim.AdamW(
+        param_groups,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        foreach=(False if args.ascend else None),
+    )
     warmup_steps = max(1, int(args.warmup_fraction * args.max_steps))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: lr_schedule(s, warmup_steps, args.max_steps, min_ratio=args.min_lr_ratio)
@@ -300,6 +333,7 @@ def run_train(args):
     best_v02_nll = float("inf")
     best_dev_nll = float("inf")
     tokens_seen = 0
+    pending_optimizer = None
     resume_ckpt = None
     if args.resume_from:
         resume_ckpt = Path(args.resume_from)
@@ -311,7 +345,13 @@ def run_train(args):
         student_raw.load_state_dict(saved["student"])
         if projectors is not None and saved.get("projectors") is not None:
             projectors.load_state_dict(saved["projectors"])
-        optimizer.load_state_dict(saved["optimizer"])
+        # On the first no_sync accumulation after restart, gradients do
+        # not yet alias DDP's buckets. Avoid overlapping the Adam moments
+        # with that transient allocation and the full forward activations.
+        if args.ascend and world_size > 1 and args.bucket_grad and int(saved["step"]) < args.max_steps:
+            pending_optimizer = saved.pop("optimizer")
+        else:
+            optimizer.load_state_dict(saved["optimizer"])
         scheduler.load_state_dict(saved["scheduler"])
         if saved.get("scaler") is not None and scaler.is_enabled():
             scaler.load_state_dict(saved["scaler"])
@@ -322,8 +362,15 @@ def run_train(args):
         best_dev_nll = float(saved.get("best_dev_nll", float("inf")))
         if is_main:
             print(f"Resumed from {resume_ckpt} at step={start_step} tokens_seen={tokens_seen:,}", flush=True)
+        del saved
 
-    student = DDP(student_raw, device_ids=[local_rank], find_unused_parameters=False) if world_size > 1 else student_raw
+    use_bucket_views = args.bucket_grad and world_size > 1
+    student = student_raw
+    if world_size > 1:
+        student = DDP(
+            student_raw, device_ids=[local_rank], find_unused_parameters=False,
+            gradient_as_bucket_view=use_bucket_views,
+        )
     if projectors is not None and world_size > 1 and any(p.requires_grad for p in projectors.parameters()):
         projectors_mod = DDP(projectors, device_ids=[local_rank])
     else:
@@ -344,6 +391,11 @@ def run_train(args):
             f"effL={student_raw.effective_layers()} world={world_size} | {writer.banner()}",
             flush=True,
         )
+        if args.ascend:
+            print(
+                f"Ascend training with {args.attention_plan=} {args.gemm_plan=} {args.teacher_table=} "
+                f"{args.bucket_grad=} {args.split_microbatches=} {args.remat_gelu=}", flush=True,
+            )
         steps_path = run_dir / "steps.jsonl"
         if start_step > 0 and steps_path.is_file():
             kept = []
@@ -513,7 +565,8 @@ def run_train(args):
     for step in range(start_step + 1, args.max_steps + 1):
         final_step = step
         t0 = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
+        # Keep DDP gradient views attached during no_sync accumulation.
+        optimizer.zero_grad(set_to_none=not use_bucket_views)
 
         micro_batches = []
         for _ in range(args.grad_accum):
@@ -531,7 +584,10 @@ def run_train(args):
                     max_seqs=args.max_seqs_per_microbatch,
                 )
                 idxs = next(batch_iter)
-            micro_batches.append([dataset.get_tensor(i) for i in idxs])
+            # Split after sampling so resume offsets and the sequences used in
+            # each update remain unchanged. Only the final slice synchronizes.
+            for part in split_batch(idxs, args.split_microbatches):
+                micro_batches.append([dataset.get_tensor(i) for i in part])
 
         total_targets = sum(len(s) - 1 for mb in micro_batches for s in mb)
         total_residues = sum(len(s) - 2 for mb in micro_batches for s in mb)
@@ -563,6 +619,14 @@ def run_train(args):
             teacher_states = None
             if teacher is not None:
                 with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, enabled=use_autocast):
+                    if check_teacher:
+                        enabled = check_and_configure_teacher(teacher, ids, layers=teacher_layers)
+                        check_teacher = False
+                        if is_main:
+                            if enabled:
+                                print("FP16 teacher first-batch parity passed", flush=True)
+                            else:
+                                print("Teacher mismatch, keeping original FP16 teacher on all ranks", flush=True)
                     t_out = teacher(
                         ids,
                         use_cache=False,
@@ -649,12 +713,27 @@ def run_train(args):
                 obj_acc += loss.detach().item()
 
         all_params = [p for g in param_groups for p in g["params"]]
+        if pending_optimizer is not None:
+            # Restore param group LRs and moments before any optimizer work.
+            optimizer.load_state_dict(pending_optimizer)
+            pending_optimizer = None
+            if is_main:
+                print(f"Restored optimizer after backward at step={step}", flush=True)
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(all_params, args.clip_norm)
+        torch.nn.utils.clip_grad_norm_(
+            all_params,
+            args.clip_norm,
+            foreach=(False if args.ascend else None),
+        )
         scaler.step(optimizer)
+        if args.ascend and is_main and scaler.found_inf:
+            print(f"Skipping nonfinite optimizer update at step={step}", flush=True)
         scaler.update()
         scheduler.step()
 
+        if args.ascend:
+            # Include the device-side optimizer work in the recorded step time.
+            torch.npu.synchronize()
         step_secs = time.perf_counter() - t0
         tokens_seen += total_residues * world_size
 
@@ -874,6 +953,31 @@ def parse_args():
     p.add_argument("--bridge-per-step", action="store_true")
     p.add_argument("--use-hyper-conn", action="store_true")
     p.add_argument("--grad-checkpoint", action="store_true")
+    p.add_argument("--ascend", action="store_true", help="Use torch_npu on Ascend instead of CUDA")
+    p.add_argument("--checkpoint-keep-last", type=int, default=0, metavar="N",
+                   help="Save activations for the last N unfolded block calls instead of recomputing them")
+    p.add_argument("--train-fused-gelu", action="store_true",
+                   help="Use native tanh GELU in student training, preserving the original evaluation path")
+    p.add_argument("--train-npu-rope", action="store_true",
+                   help="Use Ascend interleaved RoPE and BSND causal attention for student training")
+    p.add_argument("--train-npu-swiglu", action="store_true",
+                   help="Fuse the gate activation and multiplication in dense student adapters")
+    p.add_argument("--fold-lora", action="store_true",
+                   help="Form differentiable per-pass weights during training (zero LoRA dropout only)")
+    p.add_argument("--teacher-table", action="store_true",
+                   help="Use a compiled FP16 teacher GELU table with FP32 RoPE and BSND")
+    p.add_argument("--bucket-grad", action="store_true",
+                   help="Keep DDP gradient views for fixed-depth dense training")
+    p.add_argument("--remat-gelu", action="store_true",
+                   help="Recompute only the activation feeding the FFN output projection")
+    p.add_argument("--gemm-plan", choices=("default", "ffn", "grad", "out", "auto"), default="default",
+                   help="FP16 addmm for unaligned FFN gradients (ffn), FFN and QKV gradients (grad), output projection (out), or all three (auto)")
+    p.add_argument("--attention-plan", choices=("default", "short", "heads"), default="default",
+                   help="Use dense masks for 128/256 or packed BNSD from length 256")
+    p.add_argument("--packed-rotary", action="store_true",
+                   help="Use the AscendC A4 FP16 fused QVK unpack, RoPE and backward kernel")
+    p.add_argument("--share-ln-cast", action="store_true",
+                   help="Share one mixed-precision LayerNorm output between QKV and MLP in training")
     p.add_argument("--max-params", type=int, default=MEDIUM_PARAM_CAP)
     p.add_argument("--ce-weight", type=float, default=0.1)
     p.add_argument("--kd-weight", type=float, default=0.9)
@@ -893,6 +997,8 @@ def parse_args():
     p.add_argument("--tokens-per-microbatch", type=int, default=6144)
     p.add_argument("--max-seqs-per-microbatch", type=int, default=256)
     p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--split-microbatches", type=int, default=1, metavar="N",
+                   help="Split each sampled batch into N slices without changing the optimizer batch")
     p.add_argument("--max-steps", type=int, default=4000)
     p.add_argument("--eval-every", type=int, default=500)
     p.add_argument("--log-every", type=int, default=50)
@@ -910,7 +1016,34 @@ def parse_args():
     p.add_argument("--early-stop-patience", type=int, default=2)
     p.add_argument("--early-stop-min-delta", type=float, default=0.0015)
     p.add_argument("--early-stop-train-kl-rise", type=float, default=0.05)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.split_microbatches < 1:
+        p.error("--split-microbatches must be positive")
+    if (args.split_microbatches > 1 or args.bucket_grad) and (
+            args.random_k_min or args.moe_num_experts or args.hidden_weight or args.deep_sup_weight):
+        p.error("Batch splitting and bucket views require fixed-depth dense CE/KD training")
+    if (args.train_npu_rope or args.train_npu_swiglu or args.teacher_table or args.share_ln_cast
+            or args.packed_rotary or args.remat_gelu or args.gemm_plan != "default") and not args.ascend:
+        p.error("NPU optimizations require --ascend")
+    if args.ascend and args.amp_dtype != "fp16":
+        p.error("--ascend is supported with --amp-dtype fp16")
+    if args.gemm_plan != "default" and not args.fold_lora:
+        p.error("--gemm-plan requires Ascend FP16 with --fold-lora")
+    if args.attention_plan == "heads" and not args.packed_rotary:
+        p.error("--attention-plan heads requires --packed-rotary")
+    if args.attention_plan != "default" and not args.train_npu_rope:
+        p.error("--attention-plan requires --train-npu-rope")
+    if args.remat_gelu and (not args.train_fused_gelu or not args.fold_lora or args.grad_checkpoint):
+        p.error("--remat-gelu needs Ascend FP16 with --fold-lora --train-fused-gelu and no full checkpointing")
+    if args.packed_rotary and not args.train_npu_rope:
+        p.error("--packed-rotary requires --train-npu-rope and --amp-dtype fp16")
+    if args.teacher_table and not args.teacher_fp16:
+        p.error("--teacher-table requires an FP16 teacher")
+    if args.fold_lora and args.lora_dropout:
+        p.error("--fold-lora requires --lora-dropout 0")
+    if args.checkpoint_keep_last < 0 or (args.checkpoint_keep_last and not args.grad_checkpoint):
+        p.error("--checkpoint-keep-last must be nonnegative and requires --grad-checkpoint when nonzero")
+    return args
 
 
 if __name__ == "__main__":

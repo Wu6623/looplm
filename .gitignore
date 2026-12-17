@@ -48,3 +48,8 @@ events.out.tfevents.*
 # Vendored ProGen2 weights & nested git metadata (keep tiny model Python code + tokenizer.json)
 vendor/progen/.git/
 vendor/progen/progen2/checkpoints/
+
+# Local Ascend build products
+/kernels/*.so
+/kernels/.build-*/
+/kernel_meta/

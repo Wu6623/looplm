@@ -206,7 +206,10 @@ def evaluate_exact_fp32(student_raw, sequences, *, eos_id, device, k_eval=None, 
     patch_fast_sdpa(student_raw.model, enabled=False)
     torch.cuda.synchronize(device)
     t0 = time.monotonic()
-    totals = torch.zeros(4, dtype=torch.float64, device=device)
+    # Ascend has no device FP64 reduction. Keep the same evaluation precision
+    # by transferring the per-token losses and masks before accumulation.
+    cpu_reduce = torch.device(device).type == "npu"
+    totals = torch.zeros(4, dtype=torch.float64, device="cpu" if cpu_reduce else device)
     # Sort by length for faster eval without changing any sum
     ordered = sorted(sequences, key=len)
     for start in range(0, len(ordered), batch_size):
@@ -216,6 +219,14 @@ def evaluate_exact_fp32(student_raw, sequences, *, eos_id, device, k_eval=None, 
         ids = labels.masked_fill(~mask, 0)
         logits = student_raw(ids, k=k_eval, attention_mask=mask, use_cache=False).logits
         m = causal_token_metrics(logits, labels, eos_id=eos_id)
+        if cpu_reduce:
+            nll = m.token_nll.cpu().double()
+            residues = m.residue_mask.cpu()
+            totals[0] += (nll * residues).sum()
+            totals[1] += residues.sum()
+            totals[2] += nll.sum()
+            totals[3] += m.eos_mask.cpu().sum()
+            continue
         totals[0] += m.residue_loss_sums.sum()
         totals[1] += m.residue_mask.sum()
         totals[2] += m.token_nll.double().sum()

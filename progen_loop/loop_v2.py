@@ -145,13 +145,19 @@ class ParallelSwiGLUAdapter(nn.Module):
     def __init__(self, n_embd, mid_dim=1024):
         super().__init__()
         self.ln = nn.LayerNorm(n_embd)
+        self.train_npu_swiglu = False
         self.gate_up = nn.Linear(n_embd, 2 * mid_dim, bias=False)
         self.down = nn.Linear(mid_dim, n_embd, bias=False)
         nn.init.zeros_(self.down.weight)
 
     def forward(self, x):
         h = self.ln(x)
-        g, u = self.gate_up(h).chunk(2, dim=-1)
+        gu = self.gate_up(h)
+        if (self.train_npu_swiglu and self.training and torch.is_grad_enabled()
+                and gu.device.type == "npu"):
+            import torch_npu
+            return self.down(torch_npu.npu_swiglu(gu, dim=-1))
+        g, u = gu.chunk(2, dim=-1)
         return self.down(F.silu(g) * u)
 
 

@@ -1,6 +1,6 @@
 """v07 Looped Transformer v3 architectures for scaling ProGen2-small toward ProGen2-medium.
 
-Preserves `progen_loop/loop_v2.py` completely untouched while adding four major capabilities:
+Extends the v2 loop with four major capabilities.
 1. Track B — `SparseMoESwiGLUAdapter`: Loop-embedded Top-k Sparse MoE SwiGLU inside extra
    iterations `t >= 1`, scaling associative capacity toward 760M while keeping active params low,
    with Switch load-balancing aux loss + router z-loss and exact zero-init output.
@@ -125,6 +125,8 @@ class HybridDepthLoRALinear(nn.Module):
         super().__init__()
         self.base = base
         self.extra_only = bool(extra_only)
+        self.fold_train = False
+        self.gemm_plan = "default"
         eff_steps = max(1, int(num_steps) - 1) if self.extra_only else int(num_steps)
         self.num_steps = 1 if lora_shared else eff_steps
         self.lora_shared = bool(lora_shared)
@@ -171,6 +173,13 @@ class HybridDepthLoRALinear(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         step = _loop_step_v3.get()
+        if (self.fold_train and self.training and torch.is_grad_enabled() and
+                _lora_enabled_v3.get() and (step > 0 or not self.extra_only)):
+            return self._folded(inputs, step)
+        if (self.gemm_plan != "default" and step == 0 and self.extra_only
+                and self.fold_train and self.training and torch.is_grad_enabled()):
+            from progen_loop.student_gemm import project
+            return project(inputs, self.base.weight, self.base.bias, self.gemm_plan)
         out = self.base(inputs)
         if self.base_scales is not None and step >= 1:
             bs = self.base_scales[min(step - 1, len(self.base_scales) - 1)]
@@ -190,6 +199,28 @@ class HybridDepthLoRALinear(nn.Module):
         if self.shared_lora_a is not None:
             out = out + self.shared_scale * F.linear(F.linear(h, self.shared_lora_a), self.shared_lora_b)
         return out
+
+    def _folded(self, inputs, step):
+        w, b = self._folded_weights(step)
+        if self.gemm_plan != "default":
+            from progen_loop.student_gemm import project
+            return project(inputs, w, b, self.gemm_plan)
+        return F.linear(inputs, w, b)
+
+    def _folded_weights(self, step):
+        # Fold only for this invocation. All operands stay in the autograd graph.
+        w, b = self.base.weight, self.base.bias
+        if self.base_scales is not None and step >= 1:
+            gate = self.base_scales[min(step - 1, len(self.base_scales) - 1)]
+            w = w * gate[:, None]
+            if b is not None:
+                b = b * gate
+        if self.lora_a is not None:
+            idx = min(step - int(self.extra_only), self.num_steps - 1)
+            w = torch.add(w, self.lora_b[idx] @ self.lora_a[idx], alpha=self.scale)
+        if self.shared_lora_a is not None:
+            w = torch.add(w, self.shared_lora_b @ self.shared_lora_a, alpha=self.shared_scale)
+        return w, b
 
 
 class LoopEntryBridge(nn.Module):
@@ -277,6 +308,19 @@ class SparseMoESwiGLUAdapter(nn.Module):
         return out.reshape(orig_shape), aux_loss, z_loss, fracs.detach()
 
 
+class TrainTanhGELU(nn.Module):
+    """Use the native tanh GELU for training and preserve exact evaluation."""
+
+    def __init__(self, original: nn.Module):
+        super().__init__()
+        self.original = original
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training and torch.is_grad_enabled():
+            return F.gelu(x, approximate="tanh")
+        return self.original(x)
+
+
 class ProGenLoopV3(nn.Module):
     """v07 Looped Transformer supporting Dense Scaling, Sparse MoE, Bridge+HyperConn, and Width Expansion."""
 
@@ -309,6 +353,8 @@ class ProGenLoopV3(nn.Module):
         bridge_shared: bool = True,
         use_hyper_conn: bool = False,
         grad_checkpoint: bool = False,
+        checkpoint_keep_last: int = 0,
+        train_fused_gelu: bool = False,
     ):
         super().__init__()
         self.model = model
@@ -334,6 +380,14 @@ class ProGenLoopV3(nn.Module):
         self.use_step_emb = bool(use_step_emb)
         self.freeze_backbone = bool(freeze_backbone)
         self.grad_checkpoint = bool(grad_checkpoint)
+        if not 0 <= checkpoint_keep_last <= self.effective_layers():
+            raise ValueError("checkpoint_keep_last must be in [0, effective_layers]")
+        self.checkpoint_keep_last = checkpoint_keep_last
+        if train_fused_gelu:
+            if model.config.activation_function != "gelu_new":
+                raise ValueError("train_fused_gelu requires a gelu_new backbone")
+            for block in self.model.transformer.h:
+                block.mlp.act = TrainTanhGELU(block.mlp.act)
         self.use_hyper_conn = bool(use_hyper_conn)
         self.bridge_rank = int(bridge_rank)
         self.bridge_shared = bool(bridge_shared)
@@ -546,12 +600,17 @@ class ProGenLoopV3(nn.Module):
         present = []
 
         use_ckpt = self.grad_checkpoint and self.training and (not use_cache) and torch.is_grad_enabled()
+        # Count unfolded calls, since a shared core layer runs once per pass.
+        # The tail is released first in backward. Recompute never touches this counter.
+        remaining = expected_cache
 
         def apply_range(a: int, b: int, state: torch.Tensor) -> torch.Tensor:
+            nonlocal remaining
             cur_step = _loop_step_v3.get()
             for idx in range(a, b):
                 lp = next(past)
-                if use_ckpt:
+                remaining -= 1
+                if use_ckpt and remaining >= self.checkpoint_keep_last:
                     blk = transformer.h[idx]
 
                     def _blk_fn(s, _blk=blk, _step=cur_step):

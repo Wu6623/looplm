@@ -30,6 +30,8 @@ configs/
 
 ---
 
+For dense v07 FP16 training on Ascend 910_93, see the [optional Ascend setup, kernel tests and benchmarks](docs/v07-ascend.md). CUDA remains the default.
+
 ## Current Training Speed Baseline (4× NVIDIA A800 80GB PCIe/SXM, PyTorch 2.6 + CUDA 12.6)
 
 | Run | Architecture | Total / Active Params | Effective Depth | Global Batch | Peak VRAM/GPU | Throughput (4× A800) |
